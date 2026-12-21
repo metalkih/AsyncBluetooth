@@ -8,6 +8,7 @@ import Combine
 actor PeripheralContext {
     nonisolated let characteristicValueUpdatedSubject = PassthroughSubject<CharacteristicValueUpdateEventData, Never>()
     nonisolated let invalidatedServicesSubject = PassthroughSubject<[Service], Never>()
+    nonisolated let isReadyToSendWriteWithoutResponseSubject = PassthroughSubject<Void, Never>()
     
     private(set) lazy var readRSSIExecutor = {
         let executor = AsyncSerialExecutor<NSNumber>()
@@ -75,6 +76,12 @@ actor PeripheralContext {
         let executor = AsyncSerialExecutor<CBL2CAPChannel?>()
         flushableExecutors.append(executor)
         return executor
+    }()
+    
+    private(set) lazy var writeWithoutResponseGate = {
+        let gate = WriteWithoutResponseGate()
+        flushableExecutors.append(gate)
+        return gate
     }()
     
     private var flushableExecutors: ThreadSafeArray<FlushableExecutor> = []

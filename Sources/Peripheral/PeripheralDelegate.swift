@@ -169,4 +169,12 @@ extension PeripheralDelegate: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
         self.context.invalidatedServicesSubject.send(invalidatedServices.map { Service($0) })
     }
+    
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        self.context.isReadyToSendWriteWithoutResponseSubject.send(())
+        
+        Task {
+            await self.context.writeWithoutResponseGate.signalReady()
+        }
+    }
 }

@@ -25,6 +25,18 @@ public final class Peripheral: Sendable {
         }
     }
     
+    /// Publishes when the peripheral is again ready to send characteristic updates without a response.
+    public var isReadyToSendWriteWithoutResponsePublisher: AnyPublisher<Void, Never> {
+        get {
+            self.context.isReadyToSendWriteWithoutResponseSubject.eraseToAnyPublisher()
+        }
+    }
+    
+    /// A Boolean value that indicates whether the remote device can receive write-without-response packets.
+    public var canSendWriteWithoutResponse: Bool {
+        self.cbPeripheral.canSendWriteWithoutResponse
+    }
+    
     /// The UUID associated with the peripheral.
     public var identifier: UUID {
         self.cbPeripheral.identifier
@@ -149,16 +161,27 @@ public final class Peripheral: Sendable {
     
     /// Writes the value of a characteristic.
     public func writeValue(_ data: Data, for characteristic: Characteristic, type: CBCharacteristicWriteType) async throws {
-        try await self.context.writeCharacteristicValueExecutor.enqueue(withKey: characteristic.uuid) { [weak self] in
-            guard let self = self else { return }
-            
-            self.cbPeripheral.writeValue(data, for: characteristic.cbCharacteristic, type: type)
-            
-            guard type == .withoutResponse else {
-                return
+        switch type {
+        case .withResponse:
+            try await self.context.writeCharacteristicValueExecutor.enqueue(withKey: characteristic.uuid) { [weak self] in
+                self?.cbPeripheral.writeValue(data, for: characteristic.cbCharacteristic, type: .withResponse)
             }
-            
-            self.cbPeripheralDelegate.peripheral(self.cbPeripheral, didWriteValueFor: characteristic.cbCharacteristic, error: nil)
+        case .withoutResponse:
+            try await self.context.writeWithoutResponseGate.performWrite(
+                isConnected: { [cbPeripheral = self.cbPeripheral] in
+                    cbPeripheral.state == .connected
+                },
+                isReady: { [cbPeripheral = self.cbPeripheral] in
+                    cbPeripheral.canSendWriteWithoutResponse
+                },
+                write: { [cbPeripheral = self.cbPeripheral, cbCharacteristic = characteristic.cbCharacteristic] in
+                    cbPeripheral.writeValue(data, for: cbCharacteristic, type: .withoutResponse)
+                }
+            )
+        @unknown default:
+            try await self.context.writeCharacteristicValueExecutor.enqueue(withKey: characteristic.uuid) { [weak self] in
+                self?.cbPeripheral.writeValue(data, for: characteristic.cbCharacteristic, type: type)
+            }
         }
     }
     
