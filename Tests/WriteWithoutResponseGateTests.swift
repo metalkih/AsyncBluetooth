@@ -319,4 +319,26 @@ final class WriteWithoutResponseGateTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testRecoversViaReadinessMonitorWhenDelegateCallbackIsMissed() async throws {
+        let gate = WriteWithoutResponseGate(readinessPollIntervalNanoseconds: 5_000_000)
+        let state = MockState(connected: true, ready: false)
+        let enqueued = AsyncSignal()
+
+        let writeTask = Task {
+            try await gate.performWrite(
+                isConnected: { state.connected },
+                isReady: { state.ready },
+                onWaiterEnqueued: { enqueued.signal() },
+                write: { state.recordWrite(1) }
+            )
+        }
+        await enqueued.wait()
+
+        // Flip ready to true without invoking signalReady() to simulate a dropped CoreBluetooth callback.
+        state.ready = true
+
+        try await writeTask.value
+        XCTAssertEqual(state.writes, [1])
+    }
 }

@@ -8,21 +8,29 @@ actor WriteWithoutResponseGate: FlushableExecutor {
 
     private struct Waiter {
         let id: UUID
+        let isConnected: @Sendable () -> Bool
+        let isReady: @Sendable () -> Bool
         let continuation: CheckedContinuation<Void, Error>
     }
 
+    private let readinessPollIntervalNanoseconds: UInt64
     private var waiters: [Waiter] = []
     private var activeWaiterID: UUID?
     private var flushGeneration: UInt64 = 0
     private var lastFlushError: Error?
+    private var readinessMonitorTask: Task<Void, Never>?
+
+    init(readinessPollIntervalNanoseconds: UInt64 = 50_000_000) {
+        self.readinessPollIntervalNanoseconds = readinessPollIntervalNanoseconds
+    }
 
     var pendingWaiterCount: Int {
         self.waiters.count
     }
 
     func performWrite(
-        isConnected: @Sendable () -> Bool,
-        isReady: @Sendable () -> Bool,
+        isConnected: @Sendable @escaping () -> Bool,
+        isReady: @Sendable @escaping () -> Bool,
         onWaiterEnqueued: (@Sendable () -> Void)? = nil,
         write: @Sendable () -> Void
     ) async throws {
@@ -68,12 +76,18 @@ actor WriteWithoutResponseGate: FlushableExecutor {
                         return
                     }
 
-                    let waiter = Waiter(id: waiterID, continuation: continuation)
+                    let waiter = Waiter(
+                        id: waiterID,
+                        isConnected: isConnected,
+                        isReady: isReady,
+                        continuation: continuation
+                    )
                     if prioritizeRequeue {
                         self.waiters.insert(waiter, at: 0)
                     } else {
                         self.waiters.append(waiter)
                     }
+                    self.startReadinessMonitorIfNeeded()
                     onWaiterEnqueued?()
                 }
             } onCancel: {
@@ -90,6 +104,7 @@ actor WriteWithoutResponseGate: FlushableExecutor {
                 if isConnected() && isReady() {
                     self.wakeNextIfPossible()
                 }
+                self.stopReadinessMonitorIfIdle()
             }
 
             if self.flushGeneration != capturedGeneration {
@@ -111,6 +126,7 @@ actor WriteWithoutResponseGate: FlushableExecutor {
 
     func signalReady() {
         self.wakeNextIfPossible()
+        self.stopReadinessMonitorIfIdle()
     }
 
     func flush(error: Error) async {
@@ -120,6 +136,7 @@ actor WriteWithoutResponseGate: FlushableExecutor {
 
         let currentWaiters = self.waiters
         self.waiters.removeAll()
+        self.stopReadinessMonitorIfIdle()
         for waiter in currentWaiters {
             waiter.continuation.resume(throwing: error)
         }
@@ -139,6 +156,50 @@ actor WriteWithoutResponseGate: FlushableExecutor {
             return
         }
         let waiter = self.waiters.remove(at: index)
+        self.stopReadinessMonitorIfIdle()
         waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    /// CoreBluetooth occasionally updates `canSendWriteWithoutResponse` back to `true` after
+    /// link-layer completion without delivering `peripheralIsReady(toSendWriteWithoutResponse:)`,
+    /// especially on shared peripheral handles. Poll lazily only while waiters exist.
+    private func startReadinessMonitorIfNeeded() {
+        guard self.readinessMonitorTask == nil,
+              self.readinessPollIntervalNanoseconds > 0,
+              !self.waiters.isEmpty else {
+            return
+        }
+        let interval = self.readinessPollIntervalNanoseconds
+        self.readinessMonitorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: interval)
+                guard !Task.isCancelled, let self else { return }
+                let shouldContinue = await self.pollHeadReadiness()
+                if !shouldContinue {
+                    return
+                }
+            }
+        }
+    }
+
+    private func pollHeadReadiness() -> Bool {
+        guard let head = self.waiters.first else {
+            self.readinessMonitorTask = nil
+            return false
+        }
+        if self.activeWaiterID == nil && (!head.isConnected() || head.isReady()) {
+            self.wakeNextIfPossible()
+        }
+        if self.waiters.isEmpty {
+            self.readinessMonitorTask = nil
+            return false
+        }
+        return true
+    }
+
+    private func stopReadinessMonitorIfIdle() {
+        guard self.waiters.isEmpty else { return }
+        self.readinessMonitorTask?.cancel()
+        self.readinessMonitorTask = nil
     }
 }
