@@ -8,20 +8,43 @@ actor WriteWithoutResponseGate: FlushableExecutor {
 
     private struct Waiter {
         let id: UUID
+        let enqueuedAtNanoseconds: UInt64
         let isConnected: @Sendable () -> Bool
         let isReady: @Sendable () -> Bool
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: CheckedContinuation<WakeReason, Error>
+    }
+
+    private enum WakeReason: Sendable {
+        case readySignal
+        case readinessWaitBoundReached
     }
 
     private let readinessPollIntervalNanoseconds: UInt64
+    private let maxReadinessWaitNanoseconds: UInt64?
+    private let nowNanoseconds: @Sendable () -> UInt64
     private var waiters: [Waiter] = []
     private var activeWaiterID: UUID?
+    private var lastBoundedProceedNanoseconds: UInt64 = 0
     private var flushGeneration: UInt64 = 0
     private var lastFlushError: Error?
     private var readinessMonitorTask: Task<Void, Never>?
 
-    init(readinessPollIntervalNanoseconds: UInt64 = 50_000_000) {
+    /// - Parameters:
+    ///   - readinessPollIntervalNanoseconds: Lazy polling interval while waiters are queued (default 50ms).
+    ///   - maxReadinessWaitNanoseconds: Upper bound to wait when `canSendWriteWithoutResponse` stays `false`
+    ///     despite the link remaining connected (default 200ms). On iOS, especially in background mode or on
+    ///     shared peripheral handles, `bluetoothd` can delay or drop `peripheralIsReady(toSendWriteWithoutResponse:)`
+    ///     even after the controller has already completed prior packets (`HCI NumCompletedPkts` in ~35–90ms).
+    ///     Pass `nil` to disable the bounded-wait escape valve.
+    ///   - nowNanoseconds: Monotonic nanosecond clock for deterministic testing.
+    init(
+        readinessPollIntervalNanoseconds: UInt64 = 50_000_000,
+        maxReadinessWaitNanoseconds: UInt64? = 200_000_000,
+        nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) {
         self.readinessPollIntervalNanoseconds = readinessPollIntervalNanoseconds
+        self.maxReadinessWaitNanoseconds = maxReadinessWaitNanoseconds
+        self.nowNanoseconds = nowNanoseconds
     }
 
     var pendingWaiterCount: Int {
@@ -45,6 +68,7 @@ actor WriteWithoutResponseGate: FlushableExecutor {
         }
 
         var prioritizeRequeue = false
+        let initialEnqueuedAt = self.nowNanoseconds()
 
         while true {
             guard isConnected() else {
@@ -60,8 +84,8 @@ actor WriteWithoutResponseGate: FlushableExecutor {
             let waiterID = UUID()
             let capturedGeneration = self.flushGeneration
 
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let wakeReason: WakeReason = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<WakeReason, Error>) in
                     if !isConnected() {
                         continuation.resume(throwing: BluetoothError.noConnectionToPeripheralExists)
                         return
@@ -72,12 +96,13 @@ actor WriteWithoutResponseGate: FlushableExecutor {
                     }
                     if self.activeWaiterID == nil && self.waiters.isEmpty && isReady() {
                         self.activeWaiterID = waiterID
-                        continuation.resume(returning: ())
+                        continuation.resume(returning: .readySignal)
                         return
                     }
 
                     let waiter = Waiter(
                         id: waiterID,
+                        enqueuedAtNanoseconds: initialEnqueuedAt,
                         isConnected: isConnected,
                         isReady: isReady,
                         continuation: continuation
@@ -102,7 +127,7 @@ actor WriteWithoutResponseGate: FlushableExecutor {
                     self.activeWaiterID = nil
                 }
                 if isConnected() && isReady() {
-                    self.wakeNextIfPossible()
+                    self.wakeNextIfPossible(reason: .readySignal)
                 }
                 self.stopReadinessMonitorIfIdle()
             }
@@ -120,12 +145,18 @@ actor WriteWithoutResponseGate: FlushableExecutor {
                 return
             }
 
+            if wakeReason == .readinessWaitBoundReached {
+                self.lastBoundedProceedNanoseconds = self.nowNanoseconds()
+                write()
+                return
+            }
+
             prioritizeRequeue = true
         }
     }
 
     func signalReady() {
-        self.wakeNextIfPossible()
+        self.wakeNextIfPossible(reason: .readySignal)
         self.stopReadinessMonitorIfIdle()
     }
 
@@ -142,13 +173,13 @@ actor WriteWithoutResponseGate: FlushableExecutor {
         }
     }
 
-    private func wakeNextIfPossible() {
+    private func wakeNextIfPossible(reason: WakeReason) {
         guard self.activeWaiterID == nil, !self.waiters.isEmpty else {
             return
         }
         let next = self.waiters.removeFirst()
         self.activeWaiterID = next.id
-        next.continuation.resume(returning: ())
+        next.continuation.resume(returning: reason)
     }
 
     private func cancelWaiter(id: UUID) {
@@ -162,7 +193,8 @@ actor WriteWithoutResponseGate: FlushableExecutor {
 
     /// CoreBluetooth occasionally updates `canSendWriteWithoutResponse` back to `true` after
     /// link-layer completion without delivering `peripheralIsReady(toSendWriteWithoutResponse:)`,
-    /// especially on shared peripheral handles. Poll lazily only while waiters exist.
+    /// or leaves `canSendWriteWithoutResponse` stuck `false` in background mode / shared handles.
+    /// Poll lazily only while waiters exist.
     private func startReadinessMonitorIfNeeded() {
         guard self.readinessMonitorTask == nil,
               self.readinessPollIntervalNanoseconds > 0,
@@ -182,13 +214,25 @@ actor WriteWithoutResponseGate: FlushableExecutor {
         }
     }
 
+    func pollHeadReadinessForTesting() -> Bool {
+        self.pollHeadReadiness()
+    }
+
     private func pollHeadReadiness() -> Bool {
         guard let head = self.waiters.first else {
             self.readinessMonitorTask = nil
             return false
         }
-        if self.activeWaiterID == nil && (!head.isConnected() || head.isReady()) {
-            self.wakeNextIfPossible()
+        if self.activeWaiterID == nil {
+            if !head.isConnected() || head.isReady() {
+                self.wakeNextIfPossible(reason: .readySignal)
+            } else if let maxWait = self.maxReadinessWaitNanoseconds {
+                let now = self.nowNanoseconds()
+                let waitBaseline = max(head.enqueuedAtNanoseconds, self.lastBoundedProceedNanoseconds)
+                if now >= waitBaseline && (now - waitBaseline) >= maxWait {
+                    self.wakeNextIfPossible(reason: .readinessWaitBoundReached)
+                }
+            }
         }
         if self.waiters.isEmpty {
             self.readinessMonitorTask = nil

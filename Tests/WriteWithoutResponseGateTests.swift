@@ -109,7 +109,7 @@ final class WriteWithoutResponseGateTests: XCTestCase {
     }
 
     func testWaitsUntilSignalReadyAndPreservesFIFOOrder() async throws {
-        let gate = WriteWithoutResponseGate()
+        let gate = WriteWithoutResponseGate(maxReadinessWaitNanoseconds: nil)
         let state = MockState(connected: true, ready: false, flipReadyFalseOnWrite: true)
         let firstEnqueued = AsyncSignal()
         let secondEnqueued = AsyncSignal()
@@ -155,7 +155,7 @@ final class WriteWithoutResponseGateTests: XCTestCase {
     }
 
     func testCascadesToNextWaiterWhenPeripheralRemainsReady() async throws {
-        let gate = WriteWithoutResponseGate()
+        let gate = WriteWithoutResponseGate(maxReadinessWaitNanoseconds: nil)
         let state = MockState(connected: true, ready: false, flipReadyFalseOnWrite: false)
         let firstEnqueued = AsyncSignal()
         let secondEnqueued = AsyncSignal()
@@ -190,7 +190,7 @@ final class WriteWithoutResponseGateTests: XCTestCase {
     }
 
     func testFlushUnblocksWaitingWritesWithError() async {
-        let gate = WriteWithoutResponseGate()
+        let gate = WriteWithoutResponseGate(maxReadinessWaitNanoseconds: nil)
         let state = MockState(connected: true, ready: false)
         let enqueued = AsyncSignal()
 
@@ -217,7 +217,7 @@ final class WriteWithoutResponseGateTests: XCTestCase {
     }
 
     func testTaskCancellationUnblocksOnlyCancelledWaiter() async throws {
-        let gate = WriteWithoutResponseGate()
+        let gate = WriteWithoutResponseGate(maxReadinessWaitNanoseconds: nil)
         let state = MockState(connected: true, ready: false)
         let firstEnqueued = AsyncSignal()
         let secondEnqueued = AsyncSignal()
@@ -258,7 +258,7 @@ final class WriteWithoutResponseGateTests: XCTestCase {
     }
 
     func testSpuriousReadySignalKeepsWaiterQueuedUntilActuallyReady() async throws {
-        let gate = WriteWithoutResponseGate()
+        let gate = WriteWithoutResponseGate(maxReadinessWaitNanoseconds: nil)
         let state = MockState(connected: true, ready: false)
         let firstEnqueued = AsyncSignal()
         let secondEnqueued = AsyncSignal()
@@ -293,7 +293,7 @@ final class WriteWithoutResponseGateTests: XCTestCase {
     }
 
     func testThrowsNoConnectionWhenDisconnectedWhileWaiting() async {
-        let gate = WriteWithoutResponseGate()
+        let gate = WriteWithoutResponseGate(maxReadinessWaitNanoseconds: nil)
         let state = MockState(connected: true, ready: false)
         let enqueued = AsyncSignal()
 
@@ -340,5 +340,113 @@ final class WriteWithoutResponseGateTests: XCTestCase {
 
         try await writeTask.value
         XCTAssertEqual(state.writes, [1])
+    }
+
+    func testBoundedReadinessWaitProceedsInFIFOOrderWhenStuckNotReady() async throws {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _now: UInt64 = 1_000_000_000
+            var now: UInt64 {
+                get { lock.withLock { _now } }
+                set { lock.withLock { _now = newValue } }
+            }
+        }
+
+        let clock = FakeClock()
+        let gate = WriteWithoutResponseGate(
+            readinessPollIntervalNanoseconds: 0,
+            maxReadinessWaitNanoseconds: 200_000_000,
+            nowNanoseconds: { clock.now }
+        )
+        let state = MockState(connected: true, ready: false)
+        let firstEnqueued = AsyncSignal()
+        let secondEnqueued = AsyncSignal()
+
+        let write1 = Task {
+            try await gate.performWrite(
+                isConnected: { state.connected },
+                isReady: { state.ready },
+                onWaiterEnqueued: { firstEnqueued.signal() },
+                write: { state.recordWrite(1) }
+            )
+        }
+        await firstEnqueued.wait()
+
+        let write2 = Task {
+            try await gate.performWrite(
+                isConnected: { state.connected },
+                isReady: { state.ready },
+                onWaiterEnqueued: { secondEnqueued.signal() },
+                write: { state.recordWrite(2) }
+            )
+        }
+        await secondEnqueued.wait()
+
+        // Before 200ms bound, neither waiter writes.
+        clock.now += 150_000_000
+        _ = await gate.pollHeadReadinessForTesting()
+        XCTAssertTrue(state.writes.isEmpty)
+
+        // At 200ms, only waiter 1 proceeds; waiter 2 remains paced for another 200ms.
+        clock.now += 50_000_000
+        _ = await gate.pollHeadReadinessForTesting()
+        try await write1.value
+        XCTAssertEqual(state.writes, [1])
+        let pendingAfterFirst = await gate.pendingWaiterCount
+        XCTAssertEqual(pendingAfterFirst, 1)
+
+        // 100ms after waiter 1 proceeded, waiter 2 is still paced.
+        clock.now += 100_000_000
+        _ = await gate.pollHeadReadinessForTesting()
+        XCTAssertEqual(state.writes, [1])
+
+        // 200ms after waiter 1 proceeded, waiter 2 proceeds.
+        clock.now += 100_000_000
+        _ = await gate.pollHeadReadinessForTesting()
+        try await write2.value
+        XCTAssertEqual(state.writes, [1, 2])
+    }
+
+    func testBoundedReadinessWaitDoesNotWriteIfDisconnected() async {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _now: UInt64 = 1_000_000_000
+            var now: UInt64 {
+                get { lock.withLock { _now } }
+                set { lock.withLock { _now = newValue } }
+            }
+        }
+
+        let clock = FakeClock()
+        let gate = WriteWithoutResponseGate(
+            readinessPollIntervalNanoseconds: 0,
+            maxReadinessWaitNanoseconds: 200_000_000,
+            nowNanoseconds: { clock.now }
+        )
+        let state = MockState(connected: true, ready: false)
+        let enqueued = AsyncSignal()
+
+        let writeTask = Task {
+            try await gate.performWrite(
+                isConnected: { state.connected },
+                isReady: { state.ready },
+                onWaiterEnqueued: { enqueued.signal() },
+                write: { state.recordWrite(1) }
+            )
+        }
+        await enqueued.wait()
+
+        state.connected = false
+        clock.now += 300_000_000
+        _ = await gate.pollHeadReadinessForTesting()
+
+        do {
+            try await writeTask.value
+            XCTFail("Expected noConnectionToPeripheralExists")
+        } catch BluetoothError.noConnectionToPeripheralExists {
+            XCTAssertTrue(state.writes.isEmpty)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 }
